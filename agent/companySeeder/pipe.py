@@ -1,26 +1,67 @@
-import json
 import logging
 
-from langgraph.graph import StateGraph, END
+from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import MemorySaver
 
 from agent.companySeeder.functions import (
     CompanySeedState,
+    tavily_website_scraper,
     fetch_company_research_raw,
+    sanitise_company_research_data,
+    fetch_company_research_from_scrape,
     structure_company_profile,
 )
 
 logger = logging.getLogger("company_seeder_pipeline")
 
 
+def sanitiser_router(state: CompanySeedState) -> str:
+    """Route to scrape-grounded research when sanitiser detects a conflict."""
+    if state.get("research_data_consistent") is False:
+        logger.info("[SANITISER_ROUTER] Conflict detected -> fetch_company_research_from_scrape")
+        return "fetch_company_research_from_scrape"
+    logger.info("[SANITISER_ROUTER] Data consistent -> structure_company_profile")
+    return "structure_company_profile"
+
+
+# ──────────────────────────────────────────────────────────────
+# Build Graph
+#
+#  [1a] tavily_website_scraper     (parallel; skipped when not https://)
+#  [1b] fetch_company_research_raw (parallel; unchanged)
+#           ↓
+#  [2] sanitise_company_research_data
+#       ├─ consistent   → structure_company_profile
+#       └─ conflict     → fetch_company_research_from_scrape → structure_company_profile
+#           ↓
+#  [3] structure_company_profile
+#           ↓
+#         END
+# ──────────────────────────────────────────────────────────────
+
 memory = MemorySaver()
 workflow = StateGraph(CompanySeedState)
 
+workflow.add_node("tavily_website_scraper", tavily_website_scraper)
 workflow.add_node("fetch_company_research_raw", fetch_company_research_raw)
+workflow.add_node("sanitise_company_research_data", sanitise_company_research_data)
+workflow.add_node("fetch_company_research_from_scrape", fetch_company_research_from_scrape)
 workflow.add_node("structure_company_profile", structure_company_profile)
 
-workflow.set_entry_point("fetch_company_research_raw")
-workflow.add_edge("fetch_company_research_raw", "structure_company_profile")
+workflow.add_edge(START, "tavily_website_scraper")
+workflow.add_edge(START, "fetch_company_research_raw")
+workflow.add_edge("tavily_website_scraper", "sanitise_company_research_data")
+workflow.add_edge("fetch_company_research_raw", "sanitise_company_research_data")
+
+workflow.add_conditional_edges(
+    "sanitise_company_research_data",
+    sanitiser_router,
+    {
+        "fetch_company_research_from_scrape": "fetch_company_research_from_scrape",
+        "structure_company_profile": "structure_company_profile",
+    },
+)
+workflow.add_edge("fetch_company_research_from_scrape", "structure_company_profile")
 workflow.add_edge("structure_company_profile", END)
 
 company_seeder_app = workflow.compile(checkpointer=memory)
@@ -38,7 +79,9 @@ company_seeder_app = workflow.compile(checkpointer=memory)
 #   "website_url": "https://acme.com",
 #   "linkedin_url": "https://www.linkedin.com/company/acme",
 #   "timestamp_iso": null,
+#   "tavily_scrape_data": null,
 #   "company_research_raw": "",
+#   "research_data_consistent": null,
 #   "company": {},
 #   "brandEntity": {},
 #   "offerings": [],
@@ -107,4 +150,3 @@ company_seeder_app = workflow.compile(checkpointer=memory)
 #   ],
 #   "branding": null
 # }
-
