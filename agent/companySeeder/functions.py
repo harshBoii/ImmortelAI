@@ -250,9 +250,10 @@ Cover wherever applicable (use clear section headings in plain text):
 """
 
 
-def tavily_website_scraper(state: CompanySeedState) -> CompanySeedState:
+def tavily_website_scraper(state: CompanySeedState) -> Dict[str, Any]:
     """
     Node 1: Scrape the company website via Tavily Extract when website_url is https.
+    Returns only keys this node owns (safe for parallel fan-out).
     """
     node = "COMPANY_SEEDER_TAVILY_SCRAPE"
     logger.info("=" * 60)
@@ -261,21 +262,18 @@ def tavily_website_scraper(state: CompanySeedState) -> CompanySeedState:
     website_url = (state.get("website_url") or "").strip()
     if not website_url.lower().startswith("https://"):
         logger.info("[%s] Skipping — website_url does not start with https://", node)
-        state["tavily_scrape_data"] = None
-        return state
+        return {"tavily_scrape_data": None}
 
     api_key = os.environ.get("TAVILY_API_KEY", "").strip()
     if not api_key:
         logger.warning("[%s] TAVILY_API_KEY not set; skipping scrape", node)
-        state["tavily_scrape_data"] = None
-        return state
+        return {"tavily_scrape_data": None}
 
     try:
         from tavily import TavilyClient  # type: ignore
     except ImportError as exc:
         logger.warning("[%s] tavily-python not installed; skipping scrape — %s", node, exc)
-        state["tavily_scrape_data"] = None
-        return state
+        return {"tavily_scrape_data": None}
 
     client = TavilyClient(api_key)
     import time as _time
@@ -292,22 +290,21 @@ def tavily_website_scraper(state: CompanySeedState) -> CompanySeedState:
         raw_content = ""
         if results:
             raw_content = (results[0].get("raw_content") or "").strip()
-        state["tavily_scrape_data"] = raw_content or None
+        scrape_data = raw_content or None
         logger.info(
             "[%s] Extract complete in %.2fs — %d chars",
             node,
             elapsed,
             len(raw_content),
         )
+        return {"tavily_scrape_data": scrape_data}
     except Exception as exc:
         elapsed = _time.time() - t0
         logger.error("[%s] Tavily extract FAILED after %.2fs: %s", node, elapsed, exc)
-        state["tavily_scrape_data"] = None
-
-    return state
+        return {"tavily_scrape_data": None}
 
 
-def fetch_company_research_raw(state: CompanySeedState) -> CompanySeedState:
+def fetch_company_research_raw(state: CompanySeedState) -> Dict[str, Any]:
     """
     Node 1: Use the LLM to produce a free-form research memo about the company
     (website + optional LinkedIn as anchors). Output is plain text, not JSON.
@@ -320,7 +317,6 @@ def fetch_company_research_raw(state: CompanySeedState) -> CompanySeedState:
     linkedin_url = state.get("linkedin_url")
 
     timestamp_iso = state.get("timestamp_iso") or _now_midnight_iso()
-    state["timestamp_iso"] = timestamp_iso
 
     logger.info("[%s] website_url=%s | linkedin_url=%s", node, website_url, linkedin_url)
 
@@ -365,9 +361,12 @@ Rules:
         logger.error("[%s] LLM search call FAILED after %.2fs: %s", node, elapsed, exc)
         raise
 
-    state["company_research_raw"] = (raw or "").strip()
-    logger.info("[%s] Node complete — raw memo length=%d chars", node, len(state["company_research_raw"]))
-    return state
+    company_research_raw = (raw or "").strip()
+    logger.info("[%s] Node complete — raw memo length=%d chars", node, len(company_research_raw))
+    return {
+        "timestamp_iso": timestamp_iso,
+        "company_research_raw": company_research_raw,
+    }
 
 
 def sanitise_company_research_data(state: CompanySeedState) -> CompanySeedState:
