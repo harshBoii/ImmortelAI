@@ -35,6 +35,12 @@ PAYLOAD=$(cat <<'EOF'
     ]
   },
   "competitors": ["Twilio", "Respond.io", "Gupshup", "MessageBird"],
+  "standOutProducts": [
+    {
+      "name": "WhatsApp Broadcast",
+      "shortDescription": "Bulk WhatsApp messaging with audience segmentation"
+    }
+  ],
   "models": ["gpt-4o"],
   "session_id": "bounty-test-001"
 }

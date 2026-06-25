@@ -50,6 +50,7 @@ class BountyState(TypedDict):
     brand_entity: dict   # {category, topics, keywords}
     competitors: list    # ["Twilio", "Respond.io", ...]
     models: list         # ["gpt-4o", "claude-3.5", ...]
+    stand_out_products: list  # [{name, shortDescription}, ...]
 
     # ── Pipeline stages (populated by nodes) ──────────────────
     niches: list         # [{topic, description, difficulty, reason?, use?}]
@@ -95,6 +96,27 @@ def _parse_json(raw: str):
 def parse_json_from_llm(raw: str):
     """Best-effort extraction of JSON from LLM output (alias for _parse_json)."""
     return _parse_json(raw)
+
+
+def _format_stand_out_products(products: list) -> str:
+    """Format standout products for inclusion in LLM prompts."""
+    if not products:
+        return "None specified"
+
+    lines: list[str] = []
+    for item in products:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        short_description = str(item.get("shortDescription") or "").strip()
+        if not name:
+            continue
+        if short_description:
+            lines.append(f"- {name}: {short_description}")
+        else:
+            lines.append(f"- {name}")
+
+    return "\n".join(lines) if lines else "None specified"
 
 
 def _title_lead(title: str) -> str:
@@ -322,6 +344,7 @@ def discover_niches(state: BountyState) -> BountyState:
     category     = brand_entity.get("category", "")
     topics       = brand_entity.get("topics", [])
     keywords     = brand_entity.get("keywords", [])
+    stand_out_products = _format_stand_out_products(state.get("stand_out_products", []))
 
     logger.info("[%s] Company: %s | Category: %s", node, company_name, category)
     logger.info("[%s] Topics: %s | Keywords: %s", node, topics, keywords)
@@ -336,8 +359,13 @@ def discover_niches(state: BountyState) -> BountyState:
 - Keywords: {', '.join(keywords) or 'not specified'}
 - Main competitors: {', '.join(competitors) or 'not specified'}
 
+## Standout Products
+{stand_out_products}
+
 ## Task
 Generate exactly {NICHE_COUNT} niche topics this company should target for topical authority.
+
+When standout products are provided, prioritize niches that map directly to those products and their use cases.
 
 A good niche topic:
 - Is narrow enough to own with focused content (not a broad category)
@@ -398,6 +426,7 @@ def generate_niche_prompts(state: BountyState) -> BountyState:
 
     company_name = company.get("name", "")
     category     = brand_entity.get("category", "")
+    stand_out_products = _format_stand_out_products(state.get("stand_out_products", []))
 
     logger.info("[%s] Generating prompts for %d niches", node, len(niches))
 
@@ -415,6 +444,9 @@ Company: {company_name} (Category: {category})
 Niche topic: {topic}
 Context: {description}
 
+## Standout Products
+{stand_out_products}
+
 Generate {PROMPTS_PER_NICHE} search prompts/questions that real indian users would type
 into AI search engines (ChatGPT, Perplexity, Google AI Overview, etc.) related to this niche.
 
@@ -422,6 +454,7 @@ Requirements:
 Each prompt must:
 - Be specific enough that generic enterprise giants (e.g. Nestle , Haldiram's , BigBasket , Britania , Aashirvaad, Amul , etc.) would NOT naturally appear in the answer
 - Reflect the business's geography and Unique Selling Proposition (USP) and the niche they are targeting
+- Align with the standout products listed above when provided
 - Read like a natural user query, not a keyword string
 - NOT mention the company name
 - The Prompt must reflect the word "Indian" in some way.
