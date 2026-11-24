@@ -153,3 +153,14 @@ def test_classify_rules(url, kind):
 
 def test_unknown_domain_has_no_rule():
     assert sources.classify_by_rules("https://randomsite.io/about") is None
+
+
+def test_extract_claims_drops_soft_statements(monkeypatch):
+    monkeypatch.setattr(analysis, "llm_json", lambda *a, **k: {"claims": [
+        {"factKey": None, "statedValue": "Vyapar is a strong option for kirana stores", "quote": "…", "agrees": None},
+        {"factKey": None, "statedValue": "has 1 crore users", "quote": "…", "agrees": None},
+        {"factKey": "price_month", "statedValue": "₹999 a month", "quote": "…", "agrees": False},
+    ]})
+    out = analysis.extract_claims("text", "Vyapar", [FACT])
+    assert [c["statedValue"] for c in out] == ["has 1 crore users", "₹999 a month"]
+    assert out[0]["verdict"] == "UNVERIFIABLE" and out[1]["verdict"] == "OUTDATED"

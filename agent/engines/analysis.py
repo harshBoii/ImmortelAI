@@ -141,6 +141,9 @@ def extract_claims(text: str, brand_name: str, facts: list[dict[str, Any]]) -> l
         if not isinstance(c, dict) or not c.get("statedValue"):
             continue
         fact = by_key.get(c.get("factKey") or "")
+        # Keep claims about known facts, or concrete ones (a number, price, year). Drop soft statements.
+        if not fact and not re.search(r"\d", str(c["statedValue"])):
+            continue
         out.append({"factKey": c.get("factKey") if fact else None, "statedValue": str(c["statedValue"])[:300],
                     "quote": str(c.get("quote", ""))[:600],
                     "verdict": verdict_for(str(c["statedValue"]), fact, c.get("agrees"))})
