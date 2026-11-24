@@ -120,18 +120,24 @@ def extract_claims(text: str, brand_name: str, facts: list[dict[str, Any]]) -> l
     fact_lines = "\n".join(f"- key={f['key']} | {f.get('label', f['key'])}: {f['value']}{' ' + f['unit'] if f.get('unit') else ''}"
                            for f in facts)
     data = llm_json(
-        "You extract factual claims an AI answer makes about a specific brand. Be literal: only claims "
-        "explicitly stated about the brand. Never invent claims.",
+        "You extract checkable factual claims an AI answer makes about a specific brand. Be literal and strict:\n"
+        "- Only concrete, verifiable facts explicitly asserted about THIS brand: prices, plans, free tier, "
+        "platforms, availability/regions, features or integrations it has or lacks, founding year, headquarters, "
+        "ownership, customer counts.\n"
+        "- NOT claims: opinions, recommendations, rankings, 'best for', comparisons of quality, or anything about "
+        "other brands.\n"
+        "- Silence is not a claim: if the answer simply doesn't mention something (e.g. no free plan mentioned), "
+        "do not report it.\n- Never invent claims. Return at most 8.",
         f"BRAND: {brand_name}\n\nKNOWN FACT KEYS (with the brand's true values):\n{fact_lines}\n\n"
         f"ANSWER:\n{text[:6000]}\n\n"
-        "Return {\"claims\": [{\"factKey\": <one of the keys above or null>, \"statedValue\": <what the answer "
-        "says, short>, \"quote\": <exact sentence from the answer>, \"agrees\": <true if consistent with the true "
-        "value, false if it contradicts it, null if unclear>}]}. Only include claims about the brand.",
+        "Return {\"claims\": [{\"factKey\": <one of the keys above if the claim is about that fact, else null>, "
+        "\"statedValue\": <the value the answer asserts, short>, \"quote\": <exact sentence from the answer>, "
+        "\"agrees\": <true if consistent with the true value, false if it explicitly contradicts it, null if unclear>}]}.",
         default={"claims": []},
     ) or {"claims": []}
     by_key = {f["key"]: f for f in facts}
     out = []
-    for c in data.get("claims", []) if isinstance(data, dict) else []:
+    for c in (data.get("claims", []) if isinstance(data, dict) else [])[:8]:
         if not isinstance(c, dict) or not c.get("statedValue"):
             continue
         fact = by_key.get(c.get("factKey") or "")
