@@ -1,0 +1,62 @@
+# Engine configuration for the Immortel engine service.
+# Model and tool names change often: edit them here, not in code.
+# Bump `version` whenever a model or setting changes — every answer records the version it used,
+# and the dashboard draws a "model change" marker on trend charts.
+#
+# Prices are ESTIMATES used only for cost metering and budgets. Update them from each
+# provider's pricing page; they are not billed values.
+
+version: 1
+
+engines:
+  CHATGPT:
+    label: ChatGPT
+    provider: openai
+    key_env: [OPENAI_API_KEY]
+    model: gpt-5.4-mini
+    web_search: true
+    search_context_size: medium
+    timeout_s: 90
+    price: { input_per_mtok: 0.25, output_per_mtok: 2.00, per_tool_call: 0.01 }
+
+  PERPLEXITY:
+    label: Perplexity
+    provider: perplexity
+    key_env: [PERPLEXITY_API_KEY]
+    model: sonar
+    base_url: https://api.perplexity.ai
+    web_search: true
+    timeout_s: 90
+    price: { input_per_mtok: 1.00, output_per_mtok: 1.00, per_request: 0.005 }
+
+  GEMINI:
+    label: Gemini
+    provider: gemini
+    key_env: [GEMINI_API_KEY, GOOGLE_API_KEY]
+    model: gemini-3.1-flash-lite-preview
+    web_search: true
+    timeout_s: 90
+    price: { input_per_mtok: 0.10, output_per_mtok: 0.40, per_tool_call: 0.035 }
+
+  CLAUDE:
+    label: Claude
+    provider: anthropic
+    key_env: [ANTHROPIC_API_KEY, CLAUDE_API_KEY]
+    model: claude-haiku-5-5
+    web_search: true
+    tool_type: web_search_20250305
+    max_uses: 3
+    max_tokens: 1500
+    timeout_s: 120
+    price: { input_per_mtok: 1.00, output_per_mtok: 5.00, per_tool_call: 0.01 }
+
+# Model used for analysis tasks (claims, chat signals, summaries, digests, guard).
+analysis:
+  provider: openai
+  model: gpt-5.4-mini
+  guard_model: gpt-5.4-nano
+
+# Circuit breaker per engine.
+breaker:
+  failure_threshold: 5
+  open_seconds: 60

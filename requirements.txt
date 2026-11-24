@@ -7,3 +7,17 @@ langchain-google-genai
 python-dotenv
 tavily-python
 pypdf
+# Engine service (real engine answers, analysis, crawler, sources)
+openai>=2.0
+anthropic>=0.60
+google-genai>=1.0
+httpx
+boto3
+pyyaml
+sse-starlette
+playwright
+protego
+extruct
+trafilatura
+lxml
+pytest

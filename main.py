@@ -34,6 +34,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Engine service: real engine answers, analysis, crawler audit, sources, chat intelligence.
+from agent.engines.routes import router as engines_router  # noqa: E402
+
+app.include_router(engines_router)
+
 
 @app.get("/health")
 async def health_check():

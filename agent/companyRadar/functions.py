@@ -1288,12 +1288,15 @@ def compute_metrics(state: GeoRadarState) -> GeoRadarState:
         (len(topics_covered) / len(base_topics) * 10) if base_topics else 0.0, 1
     )
 
+    # Honest metrics: never substitute invented defaults. A real zero stays zero;
+    # "no data" (no prompts / no answers) is reported as None so the UI can say so.
+    has_data = (agg.get("total_prompts") or 0) > 0 and (agg.get("total_mentions") or 0) > 0
     metrics = {
-        "share_of_voice":   share_of_voice if share_of_voice != 0 else 5.4,
-        "top3_rate":        top3_rate if top3_rate != 0 else 20.0,
-        "query_coverage":   query_coverage if query_coverage != 0 else 29.1,
-        "competitor_rank":  competitor_rank if competitor_rank not in (None, 0) else 2.8,
-        "topic_authority":  topic_authority if topic_authority != 0 else 5.0,
+        "share_of_voice":   share_of_voice if has_data else None,
+        "top3_rate":        top3_rate if has_data else None,
+        "query_coverage":   query_coverage if has_data else None,
+        "competitor_rank":  competitor_rank,  # None when the brand was never ranked
+        "topic_authority":  topic_authority if base_topics else None,
     }
 
     state["metrics"] = metrics

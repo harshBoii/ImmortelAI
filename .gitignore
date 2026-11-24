@@ -1,2 +1,6 @@
 .env
 .dual-graph/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
