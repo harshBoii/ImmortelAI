@@ -42,6 +42,14 @@ CHALLENGE_MARKERS = re.compile(
     r"(cf-chl|challenge-platform|just a moment\.\.\.|captcha|datadome|px-captcha|"
     r"request unsuccessful\. incapsula|verify you are human)", re.IGNORECASE)
 BLOCK_PAGE_MARKERS = re.compile(r"(access denied|attention required|you have been blocked|forbidden)", re.IGNORECASE)
+# The site (or its CDN) is throttling *us* — says nothing about how it treats the real bots.
+RATE_LIMIT_MARKERS = re.compile(r"(error 1015|you are being rate limited|too many requests)", re.IGNORECASE)
+POLITE_DELAY_S = 0.8  # between requests per worker; real sites (e.g. Cloudflare) rate-limit bursts
+SECONDARY_BOT_PAGES = 3  # GPTBot reads every page; other bots only need a few pages to reveal UA-based blocks
+# Endpoints and archives that aren't content pages (and are often firewalled for everyone).
+JUNK_PATH = re.compile(r"(xmlrpc\.php|/wp-(admin|login|json|includes|content)|/feed/?$|/rss|/tag/|/author/|/cdn-cgi/|"
+                       r"\.php$|/page/\d+|/amp/?$|/print/?$|/(login|log-in|signin|sign-in|register|signup|sign-up|logout|"
+                       r"password|forgot-password|account|cart|checkout)(/|$))", re.IGNORECASE)
 PRIORITY_WORDS = ("pricing", "price", "plans", "product", "features", "faq", "about", "compare", "-vs-", "/vs",
                   "alternative", "solutions", "contact")
 
@@ -188,13 +196,15 @@ def discover_pages(client: httpx.Client, base: str, priority: list[str], max_pag
     seen = {normalize_url(base)}
 
     def add(u: str) -> None:
-        if not u:
+        if not u or not re.match(r"https?://", u, re.I):  # skip javascript:, mailto:, tel:, data: links
             return
         nu = normalize_url(u)
-        if domain_of(nu) != host or nu in seen:
+        if not nu or domain_of(nu) != host or nu in seen:
             return
         if re.search(r"\.(pdf|jpg|jpeg|png|gif|svg|webp|zip|mp4|css|js)$", urlsplit(nu).path, re.I):
             return
+        if JUNK_PATH.search(urlsplit(nu).path) or urlsplit(nu).query:
+            return  # junk paths, and query URLs (?p=123 short links, filters) aren't distinct content pages
         seen.add(nu)
         found.append(nu)
 
@@ -232,6 +242,8 @@ def render(urls: list[str]) -> dict[str, str]:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
             ctx = browser.new_context(user_agent=BROWSER_UA)
+            # Text is all we need: skip images, fonts, media and CSS (each page would otherwise pull dozens of assets).
+            ctx.route("**/*", lambda r: r.abort() if r.request.resource_type in ("image", "font", "media", "stylesheet") else r.continue_())
             for u in urls:
                 page = ctx.new_page()
                 try:
@@ -262,7 +274,8 @@ def audit(domain: str, *, urls: list[str] | None = None, max_pages: int = 25, fa
     with httpx.Client(timeout=20, http2=False) as client:
         pages = discover_pages(client, base, urls or [], max_pages)
         robots = _get(client, urljoin(base, "/robots.txt"), BROWSER_UA)
-        robots_txt = robots["html"] if robots.get("status") == 200 else ""
+        robots_status = robots.get("status")
+        robots_txt = robots["html"] if robots_status == 200 else ""
         if robots.get("status") == 200 and not robots_txt:
             try:
                 robots_txt = client.get(urljoin(base, "/robots.txt"), headers={"User-Agent": BROWSER_UA}).text
@@ -270,11 +283,24 @@ def audit(domain: str, *, urls: list[str] | None = None, max_pages: int = 25, fa
                 robots_txt = ""
         rp = Protego.parse(robots_txt) if robots_txt else None
         llms = _get(client, urljoin(base, "/llms.txt"), BROWSER_UA)
-        has_llms = llms.get("status") == 200 and bool((llms.get("html") or "").strip() or llms.get("bytes"))
+        llms_status = llms.get("status")
+        has_llms = llms_status == 200 and bool((llms.get("html") or "").strip() or llms.get("bytes"))
 
-        jobs = [(u, b) for u in pages for b in fetch_bots]
-        with ThreadPoolExecutor(max_workers=4) as ex:
-            fetched = list(ex.map(lambda ub: (ub, _get(client, ub[0], FETCH_BOTS[ub[1]])), jobs))
+        throttled = {"hit": False}
+
+        def fetch(ub: tuple[str, str]) -> tuple[tuple[str, str], dict[str, Any]]:
+            if throttled["hit"]:  # stop hammering a site that is already rate-limiting us
+                return ub, {"status": None, "html": "", "headers": {}, "skipped": "rate_limited", "ms": 0, "bytes": 0}
+            res = _get(client, ub[0], FETCH_BOTS[ub[1]])
+            if _is_rate_limited(res):
+                throttled["hit"] = True
+            time.sleep(POLITE_DELAY_S)
+            return ub, res
+
+        primary = "GPTBot" if "GPTBot" in fetch_bots else (fetch_bots[0] if fetch_bots else "")
+        jobs = [(u, b) for i, u in enumerate(pages) for b in fetch_bots if b == primary or i < SECONDARY_BOT_PAGES]
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            fetched = list(ex.map(fetch, jobs))
     rendered = render(pages)
 
     results: list[dict[str, Any]] = []
@@ -286,6 +312,12 @@ def audit(domain: str, *, urls: list[str] | None = None, max_pages: int = 25, fa
                                   "line": rule[0] if rule else None}
 
     rendered_text_cache = {u: visible_text(rendered.get(u, "")) for u in pages}
+    # Our browser render was served a block/rate-limit page: we couldn't render it — that says nothing about
+    # the page or the bots, so don't compare against it.
+    render_blocked = {u for u, t in rendered_text_cache.items()
+                      if 0 < len(t) < 3000 and (BLOCK_PAGE_MARKERS.search(t) or CHALLENGE_MARKERS.search(t) or RATE_LIMIT_MARKERS.search(t))}
+    for u in render_blocked:
+        rendered_text_cache[u] = ""
     for (url, bot), res in fetched:
         path = urlsplit(url).path or "/"
         allowed = rp.can_fetch(url, bot) if rp else True
@@ -299,9 +331,27 @@ def audit(domain: str, *, urls: list[str] | None = None, max_pages: int = 25, fa
         r_present, _ = facts_present(rendered_text, facts) if rendered_text else ([], [])
         needs_js = [f for f in missing if f in r_present]
         status = res.get("status")
+        if res.get("skipped") == "rate_limited" or _is_rate_limited(res):
+            results.append({
+                "url": url, "bot": bot, "robotsAllowed": allowed, "robotsRule": rule[1] if rule else None,
+                "robotsLine": rule[0] if rule else None, "httpStatus": status, "blockedBy": None,
+                "rawChars": 0, "renderedChars": len(rendered_text), "readableRatio": 0.0, "missingFacts": [],
+                "factsPresent": [], "jsonLdTypes": [], "metaRobots": [], "latencyMs": res.get("ms"),
+                "bytes": res.get("bytes"), "verdict": "UNKNOWN",
+                "issues": [{"code": "RATE_LIMITED", "detail": "Not checked: the site was rate-limiting our checker"
+                            if res.get("skipped") else f"The site rate-limited our checker (HTTP {status}); inconclusive"}],
+                "rawExcerpt": "", "renderedExcerpt": rendered_text[:3000], "missingSections": [],
+            })
+            continue
         challenge = bool(CHALLENGE_MARKERS.search(html[:20000])) if html else False
+        # Blocked for a real browser too (our render)? Then it's a page-level block, not about AI bots.
+        # The bot was blocked AND a real browser gets the same block page → page-level block, not about AI bots.
+        bot_blocked = bool(status and status >= 400) or bool(html and len(html) < 5000 and BLOCK_PAGE_MARKERS.search(html))
+        everyone_blocked = bot_blocked and url in render_blocked
         blocked_by = None
-        if challenge:
+        if everyone_blocked:
+            pass
+        elif challenge:
             blocked_by = "CDN challenge"
         elif status in (401, 403, 429, 503):
             blocked_by = f"HTTP {status}"
@@ -314,6 +364,8 @@ def audit(domain: str, *, urls: list[str] | None = None, max_pages: int = 25, fa
             issues.append({"code": "FETCH_FAILED", "detail": res.get("error", "no response")})
         elif blocked_by:
             issues.append({"code": "HTTP_BLOCKED" if not challenge else "CDN_CHALLENGE", "detail": blocked_by})
+        elif everyone_blocked:
+            issues.append({"code": "HTTP_ERROR", "detail": f"Blocked for visitors too (HTTP {status}) — not specific to AI bots"})
         elif status >= 400:
             issues.append({"code": "HTTP_ERROR", "detail": f"HTTP {status}"})
         if status and status < 400 and not blocked_by:
@@ -326,7 +378,7 @@ def audit(domain: str, *, urls: list[str] | None = None, max_pages: int = 25, fa
         types = jsonld_types(html, url) if html else []
         if status and status < 400 and not types:
             issues.append({"code": "NO_JSONLD", "detail": "No JSON-LD structured data"})
-        mr = meta_robots(html, res.get("headers", {}))
+        mr = meta_robots(html, res.get("headers", {})) if status and status < 400 and not blocked_by else []
         if any(re.search(r"noindex|noai|none", m, re.I) for m in mr):
             issues.append({"code": "NOINDEX", "detail": "; ".join(mr)})
         if res.get("ms", 0) > 5000:
@@ -349,12 +401,29 @@ def audit(domain: str, *, urls: list[str] | None = None, max_pages: int = 25, fa
     per_bot = {}
     for b in fetch_bots:
         rows = [r for r in results if r["bot"] == b]
-        per_bot[b] = {"pages": len(rows), "readable": sum(1 for r in rows if r["verdict"] != "FAIL"),
-                      "blocked": sum(1 for r in rows if r["blockedBy"] or not r["robotsAllowed"])}
+        checked = [r for r in rows if r["verdict"] != "UNKNOWN"]
+        per_bot[b] = {"pages": len(rows), "checked": len(checked), "readable": sum(1 for r in checked if r["verdict"] != "FAIL"),
+                      "blocked": sum(1 for r in checked if r["blockedBy"] or not r["robotsAllowed"])}
     site_issues = []
-    if not has_llms:
+    limited = [r for r in results if r["verdict"] == "UNKNOWN"]
+    if render_blocked:
+        site_issues.append({"code": "RENDER_LIMITED", "detail": f"Couldn't render {len(render_blocked)} page(s) in a browser (the site blocked or rate-limited us), so JavaScript readability wasn't measured there."})
+    if limited or _is_rate_limited(robots) or _is_rate_limited(llms):
+        site_issues.append({"code": "RATE_LIMITED", "detail": f"{domain_of(base)} rate-limited our checker: {len(limited)} of "
+                            f"{len(results)} checks are inconclusive. This is about our checker, not the AI bots. Try again later."})
+    if llms_status in (404, 410):
         site_issues.append({"code": "NO_LLMS_TXT", "detail": "No /llms.txt"})
-    if not robots_txt:
+    if robots_status in (404, 410):
         site_issues.append({"code": "NO_ROBOTS_TXT", "detail": "No robots.txt (all bots allowed by default)"})
+    elif robots_status != 200:
+        site_issues.append({"code": "ROBOTS_UNREADABLE", "detail": f"Couldn't read robots.txt ({'HTTP ' + str(robots_status) if robots_status else 'no response'}); its rules are unknown"})
     return {"domain": domain_of(base), "pages": pages, "robots": robots_by_token, "perBot": per_bot,
-            "siteIssues": site_issues, "hasLlmsTxt": has_llms, "results": results}
+            "siteIssues": site_issues, "hasLlmsTxt": has_llms if llms_status in (200, 404, 410) else None,
+            "rateLimited": bool(limited), "results": results}
+
+
+def _is_rate_limited(res: dict[str, Any]) -> bool:
+    if res.get("status") == 429:
+        return True
+    html = res.get("html") or ""
+    return bool(html) and (res.get("status") or 0) >= 400 and bool(RATE_LIMIT_MARKERS.search(html[:20000]))

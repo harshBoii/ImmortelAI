@@ -98,3 +98,92 @@ def test_rerun_is_stable(site, result):
     again = crawler.audit(site, max_pages=3, facts=["₹1,299", "Growth plan"])
     simplify = lambda res: sorted((r["url"], r["bot"], r["verdict"]) for r in res["results"])  # noqa: E731
     assert simplify(again) == simplify(result)
+
+
+# ── A site whose CDN rate-limits the checker (Cloudflare error 1015) ─────────
+class Throttled(Site):
+    def do_GET(self):  # noqa: N802
+        if self.path == "/" and "bot" not in self.headers.get("User-Agent", "").lower():
+            return self._send(200, HOME)
+        return self._send(429, "<html><body>Error 1015 · You are being rate limited</body></html>")
+
+
+@pytest.fixture(scope="module")
+def throttled_site():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Throttled)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_port}"
+    srv.shutdown()
+
+
+def test_rate_limited_checks_are_inconclusive_not_blocked(throttled_site):
+    res = crawler.audit(throttled_site, max_pages=2)
+    assert res["rateLimited"] is True
+    assert all(r["verdict"] == "UNKNOWN" and r["blockedBy"] is None for r in res["results"])
+    assert all(v["blocked"] == 0 for v in res["perBot"].values())
+    codes = {i["code"] for i in res["siteIssues"]}
+    assert "RATE_LIMITED" in codes and "ROBOTS_UNREADABLE" in codes
+    assert "NO_ROBOTS_TXT" not in codes and "NO_LLMS_TXT" not in codes  # 429 is not "missing"
+    assert res["hasLlmsTxt"] is None
+
+
+def test_junk_paths_are_not_audited():
+    for path in ["/v/z/xmlrpc.php", "/feed", "/wp-admin/x", "/wp-json/v2", "/tag/billing", "/author/sam", "/cdn-cgi/l/email"]:
+        assert crawler.JUNK_PATH.search(path), path
+    for path in ["/", "/pricing", "/about-us", "/gst-billing-software", "/features/inventory"]:
+        assert not crawler.JUNK_PATH.search(path), path
+
+
+class Firewalled(Site):
+    """/blocked is firewalled for everyone (browsers too); everything else is the normal site."""
+    def do_GET(self):  # noqa: N802
+        if self.path == "/blocked":
+            return self._send(403, "<html><title>Attention Required! | Cloudflare</title><body>Sorry, you have been blocked</body></html>")
+        if self.path == "/" and "ClaudeBot" not in self.headers.get("User-Agent", ""):
+            return self._send(200, HOME.replace('<a href="/about">About</a>', '<a href="/about">About</a> <a href="/blocked">Blocked</a>'))
+        return super().do_GET()  # ClaudeBot still gets the base site's 403
+
+
+@pytest.fixture(scope="module")
+def firewalled_site():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Firewalled)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_port}"
+    srv.shutdown()
+
+
+def test_page_blocked_for_everyone_is_not_a_bot_block(firewalled_site, monkeypatch):
+    monkeypatch.setattr(crawler, "SECONDARY_BOT_PAGES", 1)
+    res = crawler.audit(firewalled_site, max_pages=4, bots=["GPTBot", "ClaudeBot"])
+    blocked_page = [r for r in res["results"] if r["url"].endswith("/blocked")]
+    assert blocked_page and all(r["blockedBy"] is None for r in blocked_page)
+    assert any(i["code"] == "HTTP_ERROR" and "visitors too" in i["detail"] for i in blocked_page[0]["issues"])
+    # ClaudeBot (a secondary bot) is only checked on the first page; its 403 there is a real UA block.
+    claude = [r for r in res["results"] if r["bot"] == "ClaudeBot"]
+    assert len(claude) == 1 and claude[0]["blockedBy"] == "HTTP 403"
+    assert len([r for r in res["results"] if r["bot"] == "GPTBot"]) == len(res["pages"])
+
+
+class RenderBlocked(Site):
+    """Bots get the page; our browser render is rate-limited (Cloudflare 1015) — as seen on a real site."""
+    def do_GET(self):  # noqa: N802
+        if "bot" not in self.headers.get("User-Agent", "").lower():
+            return self._send(429, "<html><body>Error 1015 · You are being rate limited</body></html>")
+        return self._send(200, HOME) if self.path == "/" else super().do_GET()
+
+
+@pytest.fixture(scope="module")
+def render_blocked_site():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), RenderBlocked)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_port}"
+    srv.shutdown()
+
+
+def test_blocked_render_is_not_a_page_block(render_blocked_site):
+    res = crawler.audit(render_blocked_site, max_pages=1, bots=["GPTBot"])
+    home = res["results"][0]
+    assert home["httpStatus"] == 200 and home["blockedBy"] is None
+    assert not any("visitors too" in i["detail"] for i in home["issues"])
+    assert home["readableRatio"] == 1.0  # no render to compare against → not reported as unreadable
+    assert any(i["code"] == "RENDER_LIMITED" for i in res["siteIssues"])

@@ -14,7 +14,9 @@ from .llm import llm_json
 from .textutil import domain_of, name_pattern, registrable_domain
 
 KINDS = ["REVIEW", "FORUM", "VIDEO", "REFERENCE", "EDITORIAL", "DIRECTORY", "SOCIAL", "GOVERNMENT",
-         "MARKETPLACE", "BLOG", "LISTICLE", "COMPARISON", "OTHER"]
+         "MARKETPLACE", "BLOG", "LISTICLE", "COMPARISON", "VENDOR", "OTHER"]
+# Bump when the classifier's kinds change, so the app re-classifies domains labelled by an older version.
+LLM_CLASSIFIER = "llm2"
 
 DOMAIN_KINDS: dict[str, str] = {
     # review sites (global + India)
@@ -50,7 +52,8 @@ DOMAIN_KINDS: dict[str, str] = {
 }
 
 
-def classify_by_rules(url: str) -> str | None:
+def classify_by_domain(url: str) -> str | None:
+    """Kind from the curated domain list (reliable)."""
     host = domain_of(url)
     if not host:
         return None
@@ -59,6 +62,17 @@ def classify_by_rules(url: str) -> str | None:
     for d, kind in DOMAIN_KINDS.items():
         if host == d or host.endswith("." + d):
             return kind
+    return None
+
+
+def classify_by_rules(url: str) -> str | None:
+    """Curated domains first, then URL-path guesses (a vendor's /blog/best-… page also looks like a listicle)."""
+    host = domain_of(url)
+    if not host:
+        return None
+    by_domain = classify_by_domain(url)
+    if by_domain:
+        return by_domain
     path = (urlsplit(url).path or "").lower()
     if re.search(r"(^|/)(best|top)[-_]\d*|/top-?\d+|alternatives?([-/]|$)|-alternatives", path):
         return "LISTICLE"
@@ -76,9 +90,12 @@ def classify(items: list[dict[str, str]]) -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     unknown: list[dict[str, str]] = []
     for it in items:
-        kind = classify_by_rules(it.get("url", ""))
-        row = {"url": it.get("url", ""), "domain": registrable_domain(domain_of(it.get("url", ""))),
-               "kind": kind or "OTHER", "classifiedBy": "rules" if kind else "pending"}
+        url = it.get("url", "")
+        kind = classify_by_rules(url)
+        # "domain" = curated list (reliable); "path" = a guess from the URL; LLM results are labelled LLM_CLASSIFIER.
+        how = "domain" if classify_by_domain(url) else "path"
+        row = {"url": url, "domain": registrable_domain(domain_of(url)),
+               "kind": kind or "OTHER", "classifiedBy": how if kind else "pending"}
         out.append(row)
         if not kind:
             unknown.append({"url": it.get("url", ""), "title": it.get("title", "")})
@@ -86,7 +103,9 @@ def classify(items: list[dict[str, str]]) -> list[dict[str, str]]:
         data = llm_json(
             "Classify web sources that AI answer engines cite. Kinds: " + ", ".join(KINDS) + ". "
             "LISTICLE = 'best/top N' articles; COMPARISON = 'X vs Y'; EDITORIAL = news/magazines; "
-            "BLOG = company or personal blogs; DIRECTORY = business listings; OTHER if unsure.",
+            "BLOG = independent or personal blogs; DIRECTORY = business listings; "
+            "VENDOR = a company's own site selling its product or service (product, pricing, feature, landing or signup "
+            "pages, and its own blog posts promoting that product) — you cannot get 'listed' there; OTHER if unsure.",
             "Sources:\n" + "\n".join(f"{i}. {u['url']} | {u['title']}" for i, u in enumerate(unknown[:60])) +
             "\nReturn {\"kinds\": [<kind for each source, same order>]}",
             default={"kinds": []},
@@ -96,7 +115,7 @@ def classify(items: list[dict[str, str]]) -> list[dict[str, str]]:
         for row in out:
             if row["classifiedBy"] == "pending":
                 k = kinds[idx] if idx < len(kinds) and kinds[idx] in KINDS else "OTHER"
-                row["kind"], row["classifiedBy"] = k, "llm"
+                row["kind"], row["classifiedBy"] = k, LLM_CLASSIFIER
                 idx += 1
     return out
 

@@ -18,12 +18,15 @@ def normalize_url(url: str) -> str:
     url = url.strip()
     if "://" not in url:
         url = "https://" + url
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:  # malformed links seen on real sites, e.g. "javascript:;" or "https://x.com:;"
+        return ""
     scheme = (parts.scheme or "https").lower()
     host = (parts.hostname or "").lower()
     if host.startswith("www."):
         host = host[4:]
-    port = parts.port
     netloc = host if not port or (scheme, port) in {("http", 80), ("https", 443)} else f"{host}:{port}"
     query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
              if k.lower() not in TRACKING_PARAMS and not k.lower().startswith("utm_")]
