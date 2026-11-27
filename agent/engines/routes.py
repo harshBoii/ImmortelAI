@@ -14,7 +14,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
-from . import analysis, chat_intel, crawler, sources
+from . import analysis, chat_intel, crawler, prompt_suggest, site_facts, sources
 from .adapters import run_engine
 from .config import ENGINE_IDS, engines_status, shared_secret
 from .guard import check_followup
@@ -90,7 +90,10 @@ def _analyze(answer: dict[str, Any], subjects: list[dict[str, Any]], facts: list
     if answer.get("status") != "OK":
         return {"mentions": [], "brandMentioned": False, "ownCited": False, "citations": [], "claims": []}
     res = analysis.analyze_answer(answer["text"], answer["citations"], subjects)
-    claims = analysis.extract_claims(answer["text"], brand_name, facts) if facts and res["brandMentioned"] else []
+    own = next((x for x in subjects if x.get("isSelf")), {})
+    aliases = [own.get("name", ""), *(own.get("aliases") or [])]
+    rivals = [n for x in subjects if not x.get("isSelf") for n in [x.get("name", ""), *(x.get("aliases") or [])] if n]
+    claims = analysis.extract_claims(answer["text"], brand_name, facts, aliases, rivals) if facts and res["brandMentioned"] else []
     urls = [c["url"] for c in answer["citations"]]
     for c in claims:
         if c["verdict"] in ("CONTRADICTS", "OUTDATED"):
@@ -311,3 +314,27 @@ def sources_presence(req: PresenceRequest, background: BackgroundTasks) -> dict[
         return run()
     background.add_task(run)
     return {"accepted": True, "jobId": req.jobId}
+
+
+class SiteFactsRequest(BaseModel):
+    websiteUrl: str
+    brandName: str = ""
+    maxPages: int = Field(default=6, ge=1, le=10)
+
+
+@router.post("/facts/from-website")
+def facts_from_website(req: SiteFactsRequest) -> dict[str, Any]:
+    """Facts the brand states on its own site, each with a verified quote and page URL (suggestions only)."""
+    return site_facts.facts_from_website(req.websiteUrl, req.brandName, max_pages=req.maxPages)
+
+
+class PromptSuggestRequest(BaseModel):
+    profile: dict[str, Any]
+    competitors: list[str] = []
+    existing: list[str] = []
+    count: int = Field(default=15, ge=1, le=30)
+
+
+@router.post("/prompts/suggest")
+def prompts_suggest(req: PromptSuggestRequest) -> dict[str, Any]:
+    return {"prompts": prompt_suggest.suggest_prompts(req.profile, req.competitors, req.existing, req.count)}
