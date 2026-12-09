@@ -4,3 +4,6 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# Free AEO presence check (SQLite: IP limits + 7-day domain cache)
+data/

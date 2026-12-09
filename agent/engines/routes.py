@@ -10,11 +10,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
-from . import analysis, chat_intel, crawler, prompt_suggest, site_facts, sources
+from . import analysis, chat_intel, crawler, presence_check, prompt_suggest, site_facts, sources
 from .adapters import run_engine
 from .config import ENGINE_IDS, engines_status, shared_secret
 from .guard import check_followup
@@ -338,3 +338,26 @@ class PromptSuggestRequest(BaseModel):
 @router.post("/prompts/suggest")
 def prompts_suggest(req: PromptSuggestRequest) -> dict[str, Any]:
     return {"prompts": prompt_suggest.suggest_prompts(req.profile, req.competitors, req.existing, req.count)}
+
+
+class AeoPresenceRequest(BaseModel):
+    productName: str = Field(min_length=2, max_length=80)
+    website: str = Field(min_length=3, max_length=2048)
+    clientIp: str = Field(default="", max_length=64)
+
+
+@router.post("/public/aeo-presence")
+def aeo_presence(req: AeoPresenceRequest, request: Request) -> dict[str, Any]:
+    """Free AI-presence check for the Flotic landing page. 3 fresh checks per IP per week; results are
+    cached per domain for a week (cached answers don't count against the limit). The caller (Immortel,
+    authenticated by the shared secret) forwards the visitor's IP as `clientIp`."""
+    ip = req.clientIp or (request.client.host if request.client else "") or "unknown"
+    try:
+        return presence_check.run_check(req.productName, req.website, ip)
+    except presence_check.InvalidSite as e:
+        raise HTTPException(422, str(e)) from e
+    except presence_check.RateLimited as e:
+        days = max(1, -(-e.retry_after_s // 86400))
+        raise HTTPException(
+            429, f"You've used your {presence_check.IP_LIMIT} free checks this week. Try again in {days} day{'s' if days > 1 else ''}.",
+            headers={"Retry-After": str(e.retry_after_s)}) from e
